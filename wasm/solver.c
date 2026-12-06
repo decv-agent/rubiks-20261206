@@ -204,16 +204,17 @@ static void buildMoveTables(void) {
 // ---------- pruning tables (joint BFS) ----------
 static int8_t pTwistSlice[2187*495], pFlipSlice[2048*495], pTwistFlip[2187*2048];
 static int8_t pCornerSP[40320*24], pEdgeSP[40320*24], cornerDist[40320];
-static int32_t bfsQueue[4500000];
+static int32_t h1FA[8400000], h1FB[8400000];
+#define bfsQueue h1FA
 static void bfs2(int sizeA, const uint16_t *moveA, int sizeB, const uint16_t *moveB, int goalA, int goalB, const int *moves, int nm, int8_t *dist) {
   int total = sizeA * sizeB;
   for (int i = 0; i < total; i++) dist[i] = -1;
   int qh = 0, qt = 0;
-  dist[goalA*sizeB+goalB] = 0; bfsQueue[qt++] = goalA * sizeB + goalB;
+  dist[goalA*sizeB+goalB] = 0; bfsQueue[qt++] = (int)(((uint32_t)goalA << 16) | (uint32_t)goalB);
   while (qh < qt) {
-    int cur = bfsQueue[qh++]; int a = cur / sizeB, b = cur - a * sizeB; int d = dist[cur] + 1;
+    uint32_t cur = (uint32_t)bfsQueue[qh++]; int a = (int)(cur >> 16), b = (int)(cur & 0xFFFF); int d = dist[a*sizeB+b] + 1;
     int ab = a * 18, bb = b * 18;
-    for (int i = 0; i < nm; i++) { int m = moves[i]; int ni = moveA[ab+m] * sizeB + moveB[bb+m]; if (dist[ni] < 0) { dist[ni] = (int8_t)d; bfsQueue[qt++] = ni; } }
+    for (int i = 0; i < nm; i++) { int m = moves[i]; int na = moveA[ab+m], nb = moveB[bb+m]; int ni = na * sizeB + nb; if (dist[ni] < 0) { dist[ni] = (int8_t)d; bfsQueue[qt++] = (int)(((uint32_t)na << 16) | (uint32_t)nb); } }
   }
 }
 static void bfs1(int size, const uint16_t *move, int goal, const int *moves, int nm, int8_t *dist) {
@@ -249,14 +250,14 @@ static inline int hLookup(int corner, int ud, int sp) {
 }
 static void buildPhase2Frontier(void) {
   for (int i = 0; i < HSIZE; i++) hPack[i] = HEMPTY;
-  static uint32_t qPack[5500000];
-  static uint8_t qSp[5500000], qDist[5500000];
+  uint32_t *qPack = (uint32_t *)h1FA;
+  int32_t *qSD = h1FB;
   int qh = 0, qt = 0;
   int i0 = hIndex(0, 0); hPack[i0] = 0; hSp[i0] = 0; hDist[i0] = 0; hMove[i0] = 0;
-  qPack[qt] = 0; qSp[qt] = 0; qDist[qt] = 0; qt++;
+  qPack[qt] = 0; qSD[qt] = 0; qt++;
   int8_t invM[18]; for (int m = 0; m < 18; m++) invM[m] = (int8_t)invMove(m);
   while (qh < qt) {
-    uint32_t pack = qPack[qh]; int sp = qSp[qh], d = qDist[qh]; qh++;
+    uint32_t pack = qPack[qh]; int sp = qSD[qh] & 0xFF, d = qSD[qh] >> 8; qh++;
     if (d == P2BFS_DEPTH) continue;
     int corner = (int)(pack >> 16), ud = (int)(pack & 0xFFFF);
     int cb = corner * 18, ub = ud * 18, sb = sp * 18, nd = d + 1;
@@ -267,7 +268,7 @@ static void buildPhase2Frontier(void) {
       int ix = hIndex(npack, ns);
       for (;;) {
         uint32_t pp = hPack[ix];
-        if (pp == HEMPTY) { hPack[ix] = npack; hSp[ix] = (int8_t)ns; hDist[ix] = (int8_t)nd; hMove[ix] = invM[m]; qPack[qt] = npack; qSp[qt] = (uint8_t)ns; qDist[qt] = (uint8_t)nd; qt++; break; }
+        if (pp == HEMPTY) { hPack[ix] = npack; hSp[ix] = (int8_t)ns; hDist[ix] = (int8_t)nd; hMove[ix] = invM[m]; qPack[qt] = npack; qSD[qt] = ns | (nd << 8); qt++; break; }
         if (pp == npack && hSp[ix] == ns) break;
         ix = (ix + 1) & HMASK;
       }
@@ -431,7 +432,23 @@ static int h1Size = 0;
 // the 16 symmetry images. Twist minimisers are precomputed per twist;
 // flip/slice break ties among them (twist-only choice is not
 // orbit-invariant when the twist has a nontrivial stabiliser).
+static uint32_t h1Trans[2187*495*4];
+static int h1TransReady = 0;
 static inline int h1IndexOf(int twist, int flip, int slice) {
+  if (h1TransReady) {
+    const uint32_t *e = &h1Trans[(twist * 495 + slice) * 4];
+    int nc = (int)((e[0] >> 24) & 0xFF);
+    if (nc != 255) {
+      int bestFr = flipPerm[e[0] & 15][flip] ^ (int)((e[0] >> 4) & 0x7FF);
+      int bestSr = (int)((e[0] >> 15) & 0x1FF);
+      for (int i = 1; i < nc; i++) {
+        int fr = flipPerm[e[i] & 15][flip] ^ (int)((e[i] >> 4) & 0x7FF);
+        int sr = (int)((e[i] >> 15) & 0x1FF);
+        if (fr < bestFr || (fr == bestFr && sr < bestSr)) { bestFr = fr; bestSr = sr; }
+      }
+      return (twistClass[twist] * 2048 + bestFr) * 495 + bestSr;
+    }
+  }
   int nc = twistCandCount[twist];
   int s0 = twistCandSyms[twist][0];
   int bestFr = flipPerm[s0][flip] ^ flipMask[s0][slice];
@@ -443,6 +460,31 @@ static inline int h1IndexOf(int twist, int flip, int slice) {
     if (fr < bestFr || (fr == bestFr && sr < bestSr)) { bestFr = fr; bestSr = sr; }
   }
   return (twistClass[twist] * 2048 + bestFr) * 495 + bestSr;
+}
+static void buildH1Trans(void) {
+  for (int t = 0; t < 2187; t++) {
+    int nc = twistCandCount[t];
+    for (int sl = 0; sl < 495; sl++) {
+      uint32_t *e = &h1Trans[(t * 495 + sl) * 4];
+      if (nc > 4) { e[0] = 255u << 24; e[1] = e[2] = e[3] = 0; continue; }
+      for (int i = 0; i < 4; i++) {
+        if (i < nc) { int s = twistCandSyms[t][i]; e[i] = (uint32_t)s | ((uint32_t)flipMask[s][sl] << 4) | ((uint32_t)sliceSym[s][sl] << 15) | (i == 0 ? ((uint32_t)nc << 24) : 0); }
+        else e[i] = 0;
+      }
+    }
+  }
+  h1TransReady = 1;
+}
+static int32_t h1RadixCnt[65536];
+static void h1RadixSort(int32_t *a, int32_t *aux, int n) {
+  for (int i = 0; i < 65536; i++) h1RadixCnt[i] = 0;
+  for (int i = 0; i < n; i++) h1RadixCnt[a[i] & 0xFFFF]++;
+  int sum = 0; for (int i = 0; i < 65536; i++) { int c = h1RadixCnt[i]; h1RadixCnt[i] = sum; sum += c; }
+  for (int i = 0; i < n; i++) aux[h1RadixCnt[a[i] & 0xFFFF]++] = a[i];
+  for (int i = 0; i < 65536; i++) h1RadixCnt[i] = 0;
+  for (int i = 0; i < n; i++) h1RadixCnt[(aux[i] >> 16) & 0xFFFF]++;
+  sum = 0; for (int i = 0; i < 65536; i++) { int c = h1RadixCnt[i]; h1RadixCnt[i] = sum; sum += c; }
+  for (int i = 0; i < n; i++) a[h1RadixCnt[(aux[i] >> 16) & 0xFFFF]++] = aux[i];
 }
 static void buildReducedTable(void) {
   if (!useReduced) return;
@@ -474,6 +516,7 @@ static void buildReducedTable(void) {
       twistRepMoveT[c][m] = (uint16_t)t2;
     }
   }
+  buildH1Trans();
   // verify quotient edges: reduce(move(state)) == moveRep(reduce(state)) on random states
   int bad = 0;
   rngState = 777u;
@@ -520,39 +563,84 @@ static void buildReducedTable(void) {
       bad = 1;
     }
   }
+#ifdef NATIVE_TEST
+  { static clock_t _rv; fprintf(stderr, "reduced verify done bad=%d\n", bad); }
+#endif
   if (bad) { useReduced = 0; return; }
+#ifdef NATIVE_TEST
+  { int seenT[2187] = {0}; int ncd[17] = {0}; int distinct = 0;
+    for (int c = 0; c < NTWISTCLASS; c++) for (int m = 0; m < 18; m++) { int t2v = twistRepMoveT[c][m]; if (!seenT[t2v]) { seenT[t2v] = 1; distinct++; ncd[twistCandCount[t2v]]++; } }
+    fprintf(stderr, "t2v distinct=%d ncdist:", distinct); for (int i = 0; i < 17; i++) if (ncd[i]) fprintf(stderr, " %d:%d", i, ncd[i]); fprintf(stderr, "\n");
+    int ncdAll[17] = {0}; for (int t = 0; t < 2187; t++) ncdAll[twistCandCount[t]]++;
+    fprintf(stderr, "all twists ncdist:"); for (int i = 0; i < 17; i++) if (ncdAll[i]) fprintf(stderr, " %d:%d", i, ncdAll[i]); fprintf(stderr, "\n"); }
+#endif
   h1Size = NTWISTCLASS * 2048 * 495;
   for (int i = 0; i < h1Size; i++) h1dist[i] = H1_MISS;
   int goal = h1IndexOf(0, 0, SLICE_GOAL);
   h1dist[goal] = 0;
+  int32_t *front = h1FA, *next = h1FB;
+  int nFront = 1; front[0] = goal;
   for (int d = 0; d < H1_DEPTH; d++) {
     int nd = d + 1;
-    int idx = 0;
-    for (int c = 0; c < NTWISTCLASS; c++) {
-      for (int f = 0; f < 2048; f++) {
-        int fb = f * 18;
-        for (int sl = 0; sl < 495; sl++, idx++) {
-          if (h1dist[idx] != d) continue;
-          int sb = sl * 18;
-          for (int m = 0; m < 18; m++) {
-            int c2 = twistRepMoveC[c][m], t2v = twistRepMoveT[c][m];
-            int s2 = sliceMove[sb+m];
-            int f2v = flipMove[fb+m];
+    int collect = nd < H1_DEPTH;
+    if (nFront > 1) h1RadixSort(front, next, nFront);
+    int nNext = 0;
+    int i = 0;
+    while (i < nFront) {
+      int idx = front[i];
+      int cf = idx / 495;
+      int c = cf / 2048, f = cf - c * 2048;
+      int fb = f * 18;
+      int c2m[18], f2vm[18], ncM[18], pf[18][4];
+      const uint32_t *trm[18];
+      for (int m = 0; m < 18; m++) {
+        c2m[m] = twistRepMoveC[c][m];
+        f2vm[m] = flipMove[fb + m];
+        int t2v = twistRepMoveT[c][m];
+        trm[m] = &h1Trans[t2v * 495 * 4];
+        int nc = twistCandCount[t2v];
+        ncM[m] = nc > 4 ? 255 : nc;
+        if (nc <= 4) for (int ci2 = 0; ci2 < nc; ci2++) pf[m][ci2] = flipPerm[twistCandSyms[t2v][ci2]][f2vm[m]];
+      }
+      while (i < nFront && front[i] / 495 == cf) {
+        int sl = front[i] - cf * 495;
+        int sb = sl * 18;
+        for (int m = 0; m < 18; m++) {
+          int s2 = sliceMove[sb + m];
+          const uint32_t *e = &trm[m][s2 * 4];
+          int nc = ncM[m];
+          int fr2, sr2;
+          if (nc == 255) {
+            int t2v = twistRepMoveT[c][m];
             int s0 = twistCandSyms[t2v][0];
-            int fr2 = flipPerm[s0][f2v] ^ flipMask[s0][s2];
-            int sr2 = sliceSym[s0][s2];
+            fr2 = flipPerm[s0][f2vm[m]] ^ flipMask[s0][s2];
+            sr2 = sliceSym[s0][s2];
             for (int ci2 = 1; ci2 < twistCandCount[t2v]; ci2++) {
               int ss = twistCandSyms[t2v][ci2];
-              int frc = flipPerm[ss][f2v] ^ flipMask[ss][s2];
+              int frc = flipPerm[ss][f2vm[m]] ^ flipMask[ss][s2];
               int src = sliceSym[ss][s2];
               if (frc < fr2 || (frc == fr2 && src < sr2)) { fr2 = frc; sr2 = src; }
             }
-            int idx2 = (c2 * 2048 + fr2) * 495 + sr2;
-            if (h1dist[idx2] == H1_MISS) h1dist[idx2] = (uint8_t)nd;
+          } else {
+            fr2 = pf[m][0] ^ (int)((e[0] >> 4) & 0x7FF);
+            sr2 = (int)((e[0] >> 15) & 0x1FF);
+            for (int ci2 = 1; ci2 < nc; ci2++) {
+              int frc = pf[m][ci2] ^ (int)((e[ci2] >> 4) & 0x7FF);
+              int src = (int)((e[ci2] >> 15) & 0x1FF);
+              if (frc < fr2 || (frc == fr2 && src < sr2)) { fr2 = frc; sr2 = src; }
+            }
           }
+          int idx2 = (c2m[m] * 2048 + fr2) * 495 + sr2;
+          if (h1dist[idx2] == H1_MISS) { h1dist[idx2] = (uint8_t)nd; if (collect) next[nNext++] = idx2; }
         }
+        i++;
       }
     }
+#ifdef NATIVE_TEST
+    fprintf(stderr, "h1 layer %d count %d\n", d, nFront);
+#endif
+    int32_t *tmp = front; front = next; next = tmp;
+    nFront = nNext;
   }
 }
 static inline int h1Exact(int twist, int flip, int slice, int cheap) {
@@ -579,8 +667,9 @@ struct Orient {
   int twist, flip, slice, corner, lb, lb2;
   int faceMap[6];
   int inverted;
-  int bestLen, bestEst, sandEst, minDeepLB, lb12, lb13;
-  long long nodesUsed, cost13, base12;
+  int bestLen, bestEst, sandEst, minDeepLB, lb12, lb13, lb14, live13, live14, bestEst13, bestEst14, sliced14;
+  int deepHist[36];
+  long long nodesUsed, cost13, base12, cost14;
   // resumable DFS state
   int stackTop, d1cap, done, doneCap;
   int32_t stTwist[64], stFlip[64], stSlice[64], stCorner[64];
@@ -591,7 +680,7 @@ struct Orient {
   int8_t candH[64*18], candKey[64*18], candCpdb[64*18], candIdx[64*18], candCnt[64*32];
 };
 struct Cube {
-  int idx, bestLen, bestMoveLen;
+  int idx, bestLen, bestMoveLen, c13done, c14done;
   int8_t bestMoves[40];
   Orient orients[6];
   // IDA* full-cube search state (original frame)
@@ -980,7 +1069,7 @@ static int udRankOf(const int8_t *ep) {
   for (int i = 0; i < 12; i++) if (ep[i] < 8) ord[k++] = ep[i];
   return rank8(ord);
 }
-static uint16_t cornerSym[16][40320];
+static uint16_t cornerSymT[40320][16];
 static int udSymImage(int s, int slice, int uo);
 static void buildSandFrontier(void);
 // ---------- G1-sandwich: targets within 9 moves of solved + phase-2 Dijkstra ----------
@@ -1170,9 +1259,9 @@ static void buildSandSymTables(void) {
   }
 }
 static uint64_t canonP2Key(int corner, int ud, int sp, int *symOut) {
-  int bc = cornerSym[0][corner], bu = udSymImage(0, SLICE_GOAL, ud), bs = spSym[0][sp], bsy = 0;
+  int bc = cornerSymT[corner][0], bu = udSymImage(0, SLICE_GOAL, ud), bs = spSym[0][sp], bsy = 0;
   for (int s = 1; s < NSYM; s++) {
-    int c2 = cornerSym[s][corner];
+    int c2 = cornerSymT[corner][s];
     if (c2 > bc) continue;
     int u2 = udSymImage(s, SLICE_GOAL, ud);
     if (c2 == bc && u2 > bu) continue;
@@ -1402,8 +1491,10 @@ static int trySandwich(int depth) {
   int lb = projCS[corner*24+sp];
   int lb2v = projUS[ud*24+sp]; if (lb2v > lb) lb = lb2v;
   int est = depth + lb - 2; if (est < 0) est = 0;
+#ifndef SAND_EST_OFF
   if (est < curOrient->bestEst) curOrient->bestEst = est;
   if (est < curOrient->sandEst) curOrient->sandEst = est;
+#endif
   return 1; // sandwich search disabled: est-only (search applied=0 on all gate sets)
   p1LastMove = depth > 0 ? p1Moves[depth-1] : -1;
   p1LastAxis2 = (depth >= 2 && ((p1Moves[depth-1] / 3) % 3) == ((p1Moves[depth-2] / 3) % 3)) ? 1 : 0;
@@ -1454,6 +1545,7 @@ static long long runOrientationInner(Orient *orient, long long budget) {
     orient->stH[0] = (int8_t)orient->lb; orient->stCd[0] = (int8_t)cornerDist[orient->corner]; orient->stCpdb[0] = (int8_t)cornerPDBdist(orient->corner, orient->twist); orient->stCpdb[0] = (int8_t)cornerPDBdist(orient->corner, orient->twist);
     orient->stPrevFace[0] = -1; orient->stPrevAxis2[0] = 0; orient->stEntered[0] = 0;
     for (int i = 0; i < 12; i++) orient->stEp[i] = orient->ep0[i];
+    orient->minDeepLB = 99; for (int q = 0; q < 36; q++) orient->deepHist[q] = 0;
   }
   int d1cap = orient->d1cap;
   int bestLen = curCube->bestLen;
@@ -1499,15 +1591,15 @@ static long long runOrientationInner(Orient *orient, long long budget) {
         int nh = h1 > h2 ? h1 : h2; if (h3 > nh) nh = h3;
         int nc = cornerMove[cb+m];
         int cd = cornerDist[nc];
-        int cpdb = -1;
+        int cpdb = cornerPDBdist(nc, nt);
         if (nd1 >= d1cap - 1) {
-          int tot = nd1 + (nh > cd ? nh : cd);
-          if (tot <= bl - 3) {
-            cpdb = cornerPDBdist(nc, nt);
+          int lbv = nh > cd ? nh : cd; if (cpdb > lbv) lbv = cpdb;
+          int tot = nd1 + lbv;
+          if (tot < bl) {
             int8_t ep2[12];
             for (int i2 = 0; i2 < 12; i2++) ep2[i2] = orient->stEp[depth*12 + mEp[m*12+i2]];
             int epdb = edgePDBdist(ns, udOrderOf(ep2));
-            int lbv = nh > cpdb ? nh : cpdb; if (epdb > lbv) lbv = epdb;
+            if (epdb > lbv) lbv = epdb;
             if (nt == 0 && nf == 0 && ns == SLICE_GOAL) {
               int sp2 = slicePermOf(ep2);
               int ud2 = udRankOf(ep2);
@@ -1522,10 +1614,10 @@ static long long runOrientationInner(Orient *orient, long long budget) {
             tot = nd1 + lbv;
           }
           if (tot < orient->minDeepLB) orient->minDeepLB = tot;
+          orient->deepHist[tot < 35 ? tot : 35]++;
         }
         if (nd1 + nh > d1cap) continue;
         if (nd1 + cd >= bl) continue;
-        if (cpdb < 0) cpdb = cornerPDBdist(nc, nt);
         if (nd1 + cpdb >= bl) continue;
         orient->candMove[base+ncand] = (int8_t)m; orient->candTwist[base+ncand] = (uint16_t)nt; orient->candFlip[base+ncand] = (uint16_t)nf; orient->candSlice[base+ncand] = (uint16_t)ns; orient->candCorner[base+ncand] = (uint16_t)nc;
         orient->candH[base+ncand] = (int8_t)nh; orient->candKey[base+ncand] = (int8_t)cd; orient->candCpdb[base+ncand] = (int8_t)cpdb;
@@ -1570,7 +1662,10 @@ static long long runOrientationInner(Orient *orient, long long budget) {
     }
   }
   orient->stackTop = stackTop;
-  if (stackTop < 0) { orient->doneCap = d1cap; if (d1cap == 12) orient->lb12 = orient->minDeepLB; if (d1cap == 13) orient->lb13 = orient->minDeepLB; }
+  if (stackTop < 0) { orient->doneCap = d1cap;
+    if (d1cap == 12) orient->lb12 = orient->minDeepLB;
+    if (d1cap == 13 || d1cap == 14) { int live = 0; for (int q = 0; q < curCube->bestLen && q < 36; q++) live += orient->deepHist[q]; if (d1cap == 13) { orient->lb13 = orient->minDeepLB; orient->live13 = live; orient->bestEst13 = orient->bestEst; } else { orient->lb14 = orient->minDeepLB; orient->live14 = live; orient->bestEst14 = orient->bestEst; } }
+  }
   return nodes;
 }
 static long long runToCap(Orient *orient, int target, long long budget) {
@@ -1585,6 +1680,7 @@ static long long runToCap(Orient *orient, int target, long long budget) {
     orient->stH[0] = (int8_t)orient->lb; orient->stCd[0] = (int8_t)cornerDist[orient->corner];
     orient->stPrevFace[0] = -1; orient->stPrevAxis2[0] = 0; orient->stEntered[0] = 0;
     for (int i = 0; i < 12; i++) orient->stEp[i] = orient->ep0[i];
+    orient->minDeepLB = 99; for (int q = 0; q < 36; q++) orient->deepHist[q] = 0;
     used += runOrientationInner(orient, budget - used);
   }
   return used;
@@ -1679,7 +1775,10 @@ static void cubeOrder(int *order) {
     order[j+1] = v;
   }
 }
+static const char *curPhase = "?";
 static int runSlice(Orient *o, int target, long long slice) {
+  int bestBefore = o->cube->bestLen;
+  int doneBefore = o->doneCap;
   if (o->done) return 0;
   long long b = slice;
   long long remain = TOTAL_CAP_G - totalNodes;
@@ -1690,9 +1789,167 @@ static int runSlice(Orient *o, int target, long long slice) {
   o->nodesUsed += used;
   if (o->doneCap >= 12 && o->base12 == 0) o->base12 = o->nodesUsed;
   if (o->doneCap >= 13 && o->cost13 == 0) o->cost13 = o->nodesUsed;
+  if (o->doneCap >= 14 && o->cost14 == 0) o->cost14 = o->nodesUsed;
+  if (doneBefore < 13 && o->doneCap >= 13) o->cube->c13done++;
+  if (doneBefore < 14 && o->doneCap >= 14) o->cube->c14done++;
+#ifdef NATIVE_TEST
+  if (o->cube->bestLen != bestBefore) fprintf(stderr, "GAIN %s cube %d o%d target %d nodes %lld best %d->%d doneCap %d\n", curPhase, o->cube->idx+1, (int)(o - o->cube->orients), target, totalNodes, bestBefore, o->cube->bestLen, o->doneCap);
+#endif
   return totalNodes < TOTAL_CAP_G;
 }
 
+static int runSliceB(Orient *o, int target, long long slice, long long budgetEnd) {
+  long long room = budgetEnd - totalNodes;
+  if (room <= 0) return totalNodes < TOTAL_CAP_G;
+  if (slice > room) slice = room;
+  return runSlice(o, target, slice);
+}
+
+static int r14Round(long long budgetEnd, int K, int minBest) {
+  Orient *olist[60];
+  double pri[60];
+  int cidx[60];
+  long long sliceSz[60];
+  int n = 0;
+  for (int ci = 0; ci < 10; ci++) {
+    Cube *cube = &cubes[ci];
+    int best = cube->bestLen;
+    if (best < minBest) continue;
+    int parProxy = cube->idaLB + 2;
+    if (parProxy < 14) parProxy = 14;
+    if (parProxy > 16) parProxy = 16;
+    double gw = 80000.0 * parProxy * parProxy * (2.0 * best - 1.0) / ((double)best * best * (best - 1.0) * (best - 1.0));
+    double base = best >= 20 ? 1.15 : best == 19 ? 1.0 : best == 18 ? 0.55 : 0.3;
+    double slackF = 0.6 + 0.12 * (best - parProxy);
+    if (slackF < 0.6) slackF = 0.6;
+    if (slackF > 1.35) slackF = 1.35;
+    double eMoves = base * slackF;
+    Orient *oo[6]; sortOrients(cube, oo);
+    int rankOf[6];
+    for (int r = 0; r < 6; r++) rankOf[oo[r] - cube->orients] = r;
+    for (int oi = 0; oi < 6; oi++) {
+      Orient *o = &cube->orients[oi];
+      if (o->doneCap != 13 || o->done) continue;
+      long long c13 = o->cost13 ? o->cost13 : o->nodesUsed;
+      long long estLive = (long long)o->live13 * 450;
+      long long estTotal = c13 * 9;
+      long long hi = c13 * 18;
+      if (estLive > estTotal) estTotal = estLive < hi ? estLive : hi;
+      long long spent = o->nodesUsed - c13;
+      if (spent >= estTotal) estTotal = spent + 1000000;
+      if (estTotal < 1000000) estTotal = 1000000;
+      int lv = o->live13;
+      double lf = lv < 2000 ? 0.2 : lv < 4500 ? 0.35 : lv < 6500 ? 0.55 : lv <= 30000 ? 1.0 : lv <= 80000 ? 0.8 : 0.3;
+      double potF = o->lb13 <= 14 ? 1.0 : o->lb13 == 15 ? 0.45 : o->lb13 == 16 ? 1.15 : 0.8;
+      int gap = best - o->bestEst;
+      if (gap > 6) gap = 6;
+      if (gap < 0) gap = 0;
+      double gapF = 0.7 + 0.1 * gap;
+      double yf = 1.0;
+      int drop = o->bestEst13 - o->bestEst;
+      if (drop < 0) drop = 0;
+      double dropF = 1.0 + 1.2 * drop;
+      double gateF = 1.0;
+      if (drop == 0 && spent * 20 >= estTotal * 17) gateF = 0.35;
+      else if (drop == 0 && spent * 5 >= estTotal * 3) gateF = 0.5;
+      double estF = o->bestEst <= 13 ? 1.35 : 1.0;
+      double rankF = rankOf[oi] == 0 ? 1.25 : rankOf[oi] == 1 ? 1.1 : 1.0;
+      olist[n] = o;
+      cidx[n] = ci;
+      sliceSz[n] = drop >= 1 ? (estTotal - spent + 2000000) : (o->lb13 == 15 ? 800000LL : 2500000LL);
+      if (sliceSz[n] < 1000000) sliceSz[n] = 1000000;
+      pri[n] = lf * potF * gapF * yf * eMoves * rankF * gw * dropF * gateF * estF / (double)estTotal;
+      n++;
+    }
+  }
+  if (n == 0) return 0;
+  for (int i = 1; i < n; i++) {
+    Orient *v = olist[i]; double pv = pri[i]; int cv = cidx[i]; long long sv = sliceSz[i]; int j = i - 1;
+    while (j >= 0 && pri[j] < pv) { olist[j+1] = olist[j]; pri[j+1] = pri[j]; cidx[j+1] = cidx[j]; sliceSz[j+1] = sliceSz[j]; j--; }
+    olist[j+1] = v; pri[j+1] = pv; cidx[j+1] = cv; sliceSz[j+1] = sv;
+  }
+  int sliced = 0;
+  int perCube[10] = {0,0,0,0,0,0,0,0,0,0};
+  int pool = 0;
+  for (int i = 0; i < n && totalNodes < budgetEnd && pool < K; i++) {
+    Orient *o = olist[i];
+    if (perCube[cidx[i]] >= 3) continue;
+    perCube[cidx[i]]++;
+    pool++;
+    if (o->doneCap != 13 || o->done) continue;
+    if (o->cube->bestLen < minBest) continue;
+    o->sliced14 = 1;
+    if (!runSliceB(o, 14, sliceSz[i], budgetEnd)) return -1;
+    sliced = 1;
+  }
+  return sliced;
+}
+static int s15Round(long long budgetEnd, int K, int minBest) {
+  Orient *olist[60];
+  double pri[60];
+  int cidx[60];
+  long long sliceSz[60];
+  int n = 0;
+  for (int ci = 0; ci < 10; ci++) {
+    Cube *cube = &cubes[ci];
+    int best = cube->bestLen;
+    if (best < minBest) continue;
+    int parProxy = cube->idaLB + 2;
+    if (parProxy < 14) parProxy = 14;
+    if (parProxy > 16) parProxy = 16;
+    double gw = 80000.0 * parProxy * parProxy * (2.0 * best - 1.0) / ((double)best * best * (best - 1.0) * (best - 1.0));
+    double eMoves = best >= 20 ? 1.0 : best == 19 ? 0.85 : best == 18 ? 0.5 : 0.25;
+    Orient *oo[6]; sortOrients(cube, oo);
+    int rankOf[6];
+    for (int r = 0; r < 6; r++) rankOf[oo[r] - cube->orients] = r;
+    for (int oi = 0; oi < 6; oi++) {
+      Orient *o = &cube->orients[oi];
+      if (o->doneCap != 14 || o->done || o->lb14 >= best) continue;
+      long long d14 = (o->cost14 ? o->cost14 : o->nodesUsed) - (o->cost13 ? o->cost13 : 0);
+      long long estTotal = d14 * 10;
+      long long spent = o->nodesUsed - (o->cost14 ? o->cost14 : o->nodesUsed);
+      if (spent >= estTotal) estTotal = spent + 1000000;
+      if (estTotal < 1000000) estTotal = 1000000;
+      int lv = o->live14;
+      double lf = lv < 2000 ? 1.0 : lv < 8000 ? 0.85 : lv < 30000 ? 0.7 : 0.5;
+      int gap = best - o->bestEst;
+      if (gap > 6) gap = 6;
+      if (gap < 0) gap = 0;
+      double gapF = 0.7 + 0.1 * gap;
+      int drop = o->bestEst14 - o->bestEst;
+      if (drop < 0) drop = 0;
+      double dropF = 1.0 + 1.2 * drop;
+      double gateF = (drop == 0 && spent * 5 >= estTotal * 3) ? 0.6 : 1.0;
+      double rankF = rankOf[oi] == 0 ? 1.25 : rankOf[oi] == 1 ? 1.1 : 1.0;
+      olist[n] = o;
+      cidx[n] = ci;
+      sliceSz[n] = drop >= 1 ? (estTotal - spent + 3000000) : 3000000LL;
+      if (sliceSz[n] < 1000000) sliceSz[n] = 1000000;
+      pri[n] = lf * gapF * eMoves * rankF * gw * dropF * gateF / (double)estTotal;
+      n++;
+    }
+  }
+  if (n == 0) return 0;
+  for (int i = 1; i < n; i++) {
+    Orient *v = olist[i]; double pv = pri[i]; int cv = cidx[i]; long long sv = sliceSz[i]; int j = i - 1;
+    while (j >= 0 && pri[j] < pv) { olist[j+1] = olist[j]; pri[j+1] = pri[j]; cidx[j+1] = cidx[j]; sliceSz[j+1] = sliceSz[j]; j--; }
+    olist[j+1] = v; pri[j+1] = pv; cidx[j+1] = cv; sliceSz[j+1] = sv;
+  }
+  int sliced = 0;
+  int perCube[10] = {0,0,0,0,0,0,0,0,0,0};
+  int pool = 0;
+  for (int i = 0; i < n && totalNodes < budgetEnd && pool < K; i++) {
+    Orient *o = olist[i];
+    if (perCube[cidx[i]] >= 3) continue;
+    perCube[cidx[i]]++;
+    pool++;
+    if (o->doneCap != 14 || o->done) continue;
+    if (o->cube->bestLen < minBest || o->lb14 >= o->cube->bestLen) continue;
+    if (!runSliceB(o, 15, sliceSz[i], budgetEnd)) return -1;
+    sliced = 1;
+  }
+  return sliced;
+}
 __attribute__((export_name("solveAll"))) void solveAll(long long totalCap);
 __attribute__((export_name("initSolver"))) void initSolver(void);
 __attribute__((export_name("getInputPtr"))) char *getInputPtr(void);
@@ -1765,7 +2022,11 @@ void initSolver(void) {
   ITIME("cornerPDB");
   buildEdgePDB();
   ITIME("edgePDB");
+#ifdef NO_SANDWICH
+  useSandwich = 0;
+#else
   buildSandwich();
+#endif
   ITIME("sandwich");
   memoClear();
 }
@@ -1776,7 +2037,7 @@ static void setupCubes(void) {
   rotationPerm(1, perm1); rotationPerm(2, perm2);
   for (int ci = 0; ci < 10; ci++) {
     Cube *cube = &cubes[ci];
-    cube->idx = ci; cube->bestLen = 99; cube->bestMoveLen = 0;
+    cube->idx = ci; cube->bestLen = 99; cube->bestMoveLen = 0; cube->c13done = 0; cube->c14done = 0;
     char facelets[55];
     for (int i = 0; i < 54; i++) facelets[i] = inputBuf[ci * 64 + i];
     facelets[54] = 0;
@@ -1806,7 +2067,7 @@ static void setupCubes(void) {
           cube->idaLB = idaEntryH(o->twist, o->flip, o->slice, o->corner, cube->idaUd0);
           cube->idaStatus = 0; cube->idaStackTop = -1;
         }
-        o->bestLen = 99; o->bestEst = 99; o->sandEst = 99; o->minDeepLB = 99; o->lb12 = 99; o->lb13 = 99; o->nodesUsed = 0; o->cost13 = 0; o->base12 = 0;
+        o->bestLen = 99; o->bestEst = 99; o->sandEst = 99; o->minDeepLB = 99; o->lb12 = 99; o->lb13 = 99; o->lb14 = 99; o->live13 = 0; o->live14 = 0; o->bestEst13 = 99; o->bestEst14 = 99; o->sliced14 = 0; o->nodesUsed = 0; o->cost13 = 0; o->base12 = 0; o->cost14 = 0; for (int q = 0; q < 36; q++) o->deepHist[q] = 0;
         o->stackTop = -1; o->d1cap = 0; o->done = 0; o->doneCap = -1;
       }
     }
@@ -1827,7 +2088,7 @@ static void printCubeOrients(int ci, const char *tag) {
   fprintf(stderr, "%s cube %d best=%d orients:\n", tag, ci+1, cube->bestLen);
   for (int oi = 0; oi < 6; oi++) {
     Orient *o = &cube->orients[oi];
-    fprintf(stderr, "  o%d inv=%d fm=%d%d%d%d%d%d lb=%d sand=%d bestEst=%d oBest=%d doneCap=%d nodes=%lld cost13=%lld lb12=%d lb13=%d\n", oi, o->inverted, o->faceMap[0],o->faceMap[1],o->faceMap[2],o->faceMap[3],o->faceMap[4],o->faceMap[5], o->lb, o->sandEst, o->bestEst, o->bestLen, o->doneCap, o->nodesUsed, o->cost13, o->lb12, o->lb13);
+    fprintf(stderr, "  o%d inv=%d fm=%d%d%d%d%d%d lb=%d sand=%d bestEst=%d oBest=%d doneCap=%d nodes=%lld cost13=%lld lb12=%d lb13=%d live13=%d lb14=%d live14=%d\n", oi, o->inverted, o->faceMap[0],o->faceMap[1],o->faceMap[2],o->faceMap[3],o->faceMap[4],o->faceMap[5], o->lb, o->sandEst, o->bestEst, o->bestLen, o->doneCap, o->nodesUsed, o->cost13, o->lb12, o->lb13, o->live13, o->lb14, o->live14);
   }
 }
 #endif
@@ -1872,11 +2133,13 @@ void solveAll(long long totalCap) {
   excMemoClear();
   sandMemoClear();
   setupCubes();
+  curPhase = "A";
   // Phase A: cap11 all orientations
   for (int ci = 0; ci < 10; ci++) for (int oi = 0; oi < 6; oi++) { if (!runSlice(&cubes[ci].orients[oi], 11, 2000000LL)) goto fallback; }
 #ifdef NATIVE_TEST
   fprintf(stderr, "after A nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
 #endif
+  curPhase = "B";
   // Phase B: cap12 completions, all orientations
   for (int ci = 0; ci < 10; ci++) for (int oi = 0; oi < 6; oi++) {
     while (cubes[ci].orients[oi].doneCap < 12 && totalNodes < TOTAL_CAP_G) { if (!runSlice(&cubes[ci].orients[oi], 12, 4000000LL)) goto fallback; }
@@ -1884,131 +2147,177 @@ void solveAll(long long totalCap) {
 #ifdef NATIVE_TEST
   fprintf(stderr, "after B nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
 #endif
-  // Phase C: cap13 rank0 completions within 40% budget, rank1 completions within 55% (worst first)
+  curPhase = "C13";
+  // Structured scheduler v4: cap13 completions by rank, cap14 breadth
+  // slices, cap13 tail, promise-driven cap14 completions, cap15 slices.
   {
-    int order[10]; cubeOrder(order);
-    long long cBudget0 = TOTAL_CAP_G * 40 / 100;
-    for (int k = 0; k < 10 && totalNodes < cBudget0; k++) {
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
-      while (oo[0]->doneCap < 13 && totalNodes < cBudget0) { if (!runSlice(oo[0], 13, 2000000LL)) goto fallback; }
-    }
-#ifdef NATIVE_TEST
-    fprintf(stderr, "C rank0 nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
-#endif
-    long long cBudget = TOTAL_CAP_G * 55 / 100;
-    for (int k = 0; k < 10 && totalNodes < cBudget; k++) {
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
-      while (oo[1]->doneCap < 13 && totalNodes < cBudget) { if (!runSlice(oo[1], 13, 2000000LL)) goto fallback; }
-    }
-#ifdef NATIVE_TEST
-    fprintf(stderr, "C rank1 nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
-#endif
-  }
-  // Phase D1: cap14 rank0+rank1 slices (potential order) within 70% budget
-  {
-    long long dBudget = TOTAL_CAP_G * 70 / 100;
-    int order[10]; cubeOrderPotential(order);
-    for (int k = 0; k < 10 && totalNodes < dBudget; k++) {
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
-      for (int rank = 0; rank < 2 && totalNodes < dBudget; rank++) {
-        if (oo[rank]->doneCap < 14) { if (!runSlice(oo[rank], 14, 4000000LL)) goto fallback; }
+    long long bC13 = TOTAL_CAP_G * 44 / 100;
+    long long bR14a = TOTAL_CAP_G * 62 / 100;
+    long long bC13b = TOTAL_CAP_G * 79 / 100;
+    long long bR14 = TOTAL_CAP_G * 82 / 100;
+    long long bS15 = TOTAL_CAP_G * 96 / 100;
+    // C13: cap13 r0 (best>=18), r1 (best>=20-start or cheap base12), r2 (best>=20), rank-major
+    {
+      int startBest[10];
+      for (int i = 0; i < 10; i++) startBest[i] = cubes[i].bestLen;
+      // pass0: cubes starting best>=20 get r0+r1+r2 completions first (their r2 gain orients starve under rank-major budget)
+      {
+        int order[10]; cubeOrder(order);
+        for (int k = 0; k < 10 && totalNodes < bC13; k++) {
+          Cube *cube = &cubes[order[k]];
+          if (startBest[order[k]] < 20) continue;
+          Orient *oo[6]; sortOrients(cube, oo);
+          for (int rank = 0; rank < 3 && totalNodes < bC13; rank++) {
+            while (oo[rank]->doneCap < 13 && totalNodes < bC13) { if (!runSliceB(oo[rank], 13, 2000000LL, bC13)) goto fallback; }
+          }
+        }
       }
-#ifdef NATIVE_TEST
-      fprintf(stderr, "D1 cube %d pot=%d nodes=%lld best=%d\n", order[k]+1, cubePotential(&cubes[order[k]]), totalNodes, cubes[order[k]].bestLen);
-#endif
-    }
-  }
-  // Phase E1: cap15 rank0 slices (88% budget), then rank1 slices (97% budget), cubes best>=19, 8M per cube
-  for (int pass = 0; pass < 2; pass++) {
-    long long eBudget = TOTAL_CAP_G * (pass == 0 ? 88 : 99) / 100;
-    int order[10]; cubeOrderPotential(order);
-    for (int k = 0; k < 10 && totalNodes < eBudget; k++) {
-      if (cubes[order[k]].bestLen < (pass == 0 ? 19 : 20)) continue;
-      if (pass == 0) { int mn = 99; for (int oi = 0; oi < 6; oi++) { int e = orientEffEst(&cubes[order[k]].orients[oi]); if (e < mn) mn = e; } if (cubes[order[k]].bestLen - mn < 4) continue; }
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
-      long long start = totalNodes;
-      long long perCube = pass == 0 ? 12000000LL : 8000000LL;
-      int ranks = pass == 0 ? 1 : 2;
-      for (int rr = 0; rr < ranks && cubes[order[k]].bestLen >= 19 && totalNodes - start < perCube && totalNodes < eBudget; rr++) {
-        int rank = pass == 0 ? 0 : rr + 1;
-        while (oo[rank]->doneCap < 15 && cubes[order[k]].bestLen >= 19 && totalNodes - start < perCube && totalNodes < eBudget) { if (!runSlice(oo[rank], 15, 4000000LL)) goto fallback; }
-      }
-#ifdef NATIVE_TEST
-      fprintf(stderr, "E1 pass%d cube %d nodes=%lld best=%d\n", pass, order[k]+1, totalNodes, cubes[order[k]].bestLen);
-#endif
-    }
-  }
-  // Phase D2: cap13 completions first (40% of remaining budget), then cap14/15 global slices
-  {
-    long long d2Budget = totalNodes + (TOTAL_CAP_G - totalNodes) * 35 / 100;
-    Orient *olist[60];
-    int n = 0;
-    for (int ci = 0; ci < 10; ci++) for (int oi = 0; oi < 6; oi++) {
-      Orient *o = &cubes[ci].orients[oi];
-      if (o->doneCap < 13 && o->cube->bestLen - orientEffEst(o) >= 4) olist[n++] = o;
-    }
-    for (int i = 1; i < n; i++) {
-      Orient *v = olist[i]; int j = i - 1;
-      while (j >= 0) {
-        Orient *u = olist[j];
-        int pu = u->cube->bestLen - orientEffEst(u);
-        int pv = v->cube->bestLen - orientEffEst(v);
-        int cmp = pu != pv ? pv - pu : (u->base12 < v->base12 ? -1 : (u->base12 > v->base12 ? 1 : 0));
-        if (cmp <= 0) break;
-        olist[j+1] = olist[j]; j--;
-      }
-      olist[j+1] = v;
-    }
-    for (int i = 0; i < n && totalNodes < d2Budget; i++) {
-      while (olist[i]->doneCap < 13 && totalNodes < d2Budget) { if (!runSlice(olist[i], 13, 2000000LL)) goto fallback; }
-    }
-#ifdef NATIVE_TEST
-    fprintf(stderr, "D2 cap13 round nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
-#endif
-  }
-  for (int round = 0; round < 12 && totalNodes < TOTAL_CAP_G; round++) {
-    int cap = (round % 3 == 2) ? 15 : 14;
-    Orient *olist[60];
-    int n = 0;
-    for (int ci = 0; ci < 10; ci++) for (int oi = 0; oi < 6; oi++) {
-      Orient *o = &cubes[ci].orients[oi];
-      if (o->doneCap < cap && (cap == 14 || o->cube->bestLen >= 18)) olist[n++] = o;
-    }
-    if (n == 0) continue;
-    sortOrientGlobal(olist, n, cap);
-#ifdef NATIVE_TEST
-    if (round == 0) { fprintf(stderr, "D2 order cap%d:\n", cap); for (int i = 0; i < n && i < 12; i++) { Orient *o = olist[i]; fprintf(stderr, "  %d c%d/o%d pot=%d eff=%d sand=%d doneCap=%d rem=%lld\n", i, o->cube->idx+1, (int)(o - o->cube->orients), o->cube->bestLen - orientEffEst(o), orientEffEst(o), o->sandEst, o->doneCap, orientRemainEst(o, cap)); } printCubeOrients(5, "D2"); printCubeOrients(4, "D2"); printCubeOrients(9, "D2"); }
-#endif
-    for (int i = 0; i < n && totalNodes < TOTAL_CAP_G; i++) {
-      if (!runSlice(olist[i], cap, 5000000LL)) goto fallback;
-    }
-#ifdef NATIVE_TEST
-    fprintf(stderr, "D2 round %d cap%d nodes=%lld best:", round, cap, totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
-#endif
-  }
-  // Phase E2: cap13 rank2 completions, then cap15 slices
-  {
-    int order[10]; cubeOrder(order);
-    for (int k = 0; k < 10 && totalNodes < TOTAL_CAP_G; k++) {
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
-      while (oo[2]->doneCap < 13 && totalNodes < TOTAL_CAP_G) { if (!runSlice(oo[2], 13, 4000000LL)) goto fallback; }
-    }
-  }
-  for (int round = 0; round < 40 && totalNodes < TOTAL_CAP_G; round++) {
-    int order[10]; cubeOrderPotential(order);
-    int anyActive = 0;
-    for (int k = 0; k < 10 && totalNodes < TOTAL_CAP_G; k++) {
-      Orient *oo[6]; sortOrients(&cubes[order[k]], oo);
       for (int rank = 0; rank < 3; rank++) {
-        if (oo[rank]->doneCap < 15) {
-          anyActive = 1;
-          if (!runSlice(oo[rank], 15, 4000000LL)) goto fallback;
+        int order[10]; cubeOrder(order);
+        for (int k = 0; k < 10 && totalNodes < bC13; k++) {
+          Cube *cube = &cubes[order[k]];
+          Orient *oo[6]; sortOrients(cube, oo);
+          int need = cube->bestLen >= 20 ? 3 : cube->bestLen >= 19 ? 2 : cube->bestLen >= 18 ? (oo[1]->base12 <= 400000 ? 2 : 1) : 0;
+          if (rank >= need) continue;
+          if (rank == 1 && startBest[order[k]] < 20 && oo[1]->base12 > 120000 && cube->bestLen != 18) continue;
+          while (oo[rank]->doneCap < 13 && totalNodes < bC13) { if (!runSliceB(oo[rank], 13, 2000000LL, bC13)) goto fallback; }
         }
       }
     }
-    if (!anyActive) break;
+#ifdef NATIVE_TEST
+    fprintf(stderr, "C13 nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
+#endif
+    // R14a: cap14 priority rounds over C13 completions
+    curPhase = "R14";
+    for (int round = 0; round < 40 && totalNodes < bR14a; round++) {
+      int r = r14Round(bR14a, 4, 18);
+      if (r < 0) goto fallback;
+      if (r == 0) break;
+    }
+#ifdef NATIVE_TEST
+    fprintf(stderr, "R14a nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
+#endif
+    // C13b: cap13 tails cheap-first (best>=19), then best==18 r1/r2
+    curPhase = "C13b";
+    {
+      Orient *olist[60];
+      int n = 0;
+      for (int ci = 0; ci < 10; ci++) {
+        if (cubes[ci].bestLen < 19) continue;
+        for (int oi = 0; oi < 6; oi++) { Orient *o = &cubes[ci].orients[oi]; if (o->doneCap < 13 && !o->done) olist[n++] = o; }
+      }
+      for (int i = 1; i < n; i++) {
+        Orient *v = olist[i]; int j = i - 1;
+        while (j >= 0 && olist[j]->base12 > v->base12) { olist[j+1] = olist[j]; j--; }
+        olist[j+1] = v;
+      }
+      for (int i = 0; i < n && totalNodes < bC13b; i++) {
+        while (olist[i]->doneCap < 13 && !olist[i]->done && totalNodes < bC13b) { if (!runSliceB(olist[i], 13, 2000000LL, bC13b)) goto fallback; }
+      }
+      int order[10]; cubeOrderPotential(order);
+      for (int k = 0; k < 10 && totalNodes < bC13b; k++) {
+        Cube *cube = &cubes[order[k]];
+        if (cube->bestLen != 18) continue;
+        Orient *oo[6]; sortOrients(cube, oo);
+        for (int rank = 1; rank < 3 && totalNodes < bC13b; rank++) {
+          while (oo[rank]->doneCap < 13 && !oo[rank]->done && totalNodes < bC13b) { if (!runSliceB(oo[rank], 13, 2000000LL, bC13b)) goto fallback; }
+        }
+      }
+    }
+#ifdef NATIVE_TEST
+    fprintf(stderr, "C13b nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
+#endif
+    // R14b: cap14 priority rounds over all doneCap13 orients
+    curPhase = "R14";
+    for (int round = 0; round < 40 && totalNodes < bR14; round++) {
+      int r = r14Round(bR14, 8, 18);
+      if (r < 0) goto fallback;
+      if (r == 0) break;
+    }
+#ifdef NATIVE_TEST
+    fprintf(stderr, "R14 nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
+#endif
+    // S15: cap15 priority rounds
+    curPhase = "S15";
+    for (int round = 0; round < 40 && totalNodes < bS15; round++) {
+      int r = s15Round(bS15, 8, 18);
+      if (r < 0) goto fallback;
+      if (r == 0) break;
+    }
+#ifdef NATIVE_TEST
+    fprintf(stderr, "S15 nodes=%lld best:", totalNodes); for (int i = 0; i < 10; i++) fprintf(stderr, " %d", cubes[i].bestLen); fprintf(stderr, "\n");
+#endif
+    // Mop-up: finish started cap13, cap14 round, selective cap13, cap15 round, cap13 tails, alternating rounds
+    curPhase = "MOP";
+    {
+      Orient *olist[60];
+      int n = 0;
+      // phase 1+2: unified cap13 (started searches + selective rank<=1/bestEst<=14/oBest>best),
+      // ordered lb12 desc then base12 asc, budget reserves room for cap14 rounds
+      {
+        long long cap13End = TOTAL_CAP_G - TOTAL_CAP_G * 86 / 1000;
+        if (cap13End < totalNodes) cap13End = totalNodes;
+        for (int ci = 0; ci < 10; ci++) {
+          Cube *cube = &cubes[ci];
+          int best = cube->bestLen;
+          if (best < 17) continue;
+          Orient *oo[6]; sortOrients(cube, oo);
+          int rankOf[6];
+          for (int r = 0; r < 6; r++) rankOf[oo[r] - cube->orients] = r;
+          for (int oi = 0; oi < 6; oi++) {
+            Orient *o = &cube->orients[oi];
+            if (o->doneCap >= 13 || o->done) continue;
+            int partial = o->nodesUsed > o->base12;
+            int selective = rankOf[oi] < 2 && o->bestEst <= 14 && o->bestLen > best;
+            if (partial || selective) olist[n++] = o;
+          }
+        }
+        for (int i = 1; i < n; i++) {
+          Orient *v = olist[i]; int j = i - 1;
+          while (j >= 0 && (olist[j]->lb12 < v->lb12 || (olist[j]->lb12 == v->lb12 && olist[j]->base12 > v->base12))) { olist[j+1] = olist[j]; j--; }
+          olist[j+1] = v;
+        }
+        for (int i = 0; i < n && totalNodes < cap13End; i++) {
+          while (olist[i]->doneCap < 13 && !olist[i]->done && totalNodes < cap13End) { if (!runSliceB(olist[i], 13, 2000000LL, cap13End)) goto fallback; }
+        }
+      }
+      // phase 3: cap14 round, capped spend so later phases keep budget
+      long long p3End = totalNodes + TOTAL_CAP_G * 6 / 100;
+      if (p3End > TOTAL_CAP_G) p3End = TOTAL_CAP_G;
+      int r0 = r14Round(p3End, 8, 17);
+      if (r0 < 0) goto fallback;
+      // phase 4: cap15 round
+      int r0b = s15Round(TOTAL_CAP_G, 8, 17);
+      if (r0b < 0) goto fallback;
+      // phase 5: alternating cap14/cap15 rounds
+      for (int iter = 0; iter < 40 && totalNodes < TOTAL_CAP_G; iter++) {
+        int r1 = r14Round(TOTAL_CAP_G, 8, 17);
+        if (r1 < 0) goto fallback;
+        int r2 = s15Round(TOTAL_CAP_G, 8, 17);
+        if (r2 < 0) goto fallback;
+        if (r1 == 0 && r2 == 0) break;
+      }
+      // phase 6: full cap13 tails cheap-first
+      n = 0;
+      for (int ci = 0; ci < 10; ci++) {
+        if (cubes[ci].bestLen < 17) continue;
+        for (int oi = 0; oi < 6; oi++) { Orient *o = &cubes[ci].orients[oi]; if (o->doneCap < 13 && !o->done) olist[n++] = o; }
+      }
+      for (int i = 1; i < n; i++) {
+        Orient *v = olist[i]; int j = i - 1;
+        while (j >= 0 && olist[j]->base12 > v->base12) { olist[j+1] = olist[j]; j--; }
+        olist[j+1] = v;
+      }
+      for (int i = 0; i < n && totalNodes < TOTAL_CAP_G; i++) {
+        while (olist[i]->doneCap < 13 && !olist[i]->done && totalNodes < TOTAL_CAP_G) { if (!runSlice(olist[i], 13, 2000000LL)) goto fallback; }
+      }
+    }
   }
 fallback:
+#ifdef NATIVE_TEST
+  fprintf(stderr, "END nodes=%lld p1Entries=%lld p2Nodes=%lld hEntries=%lld p2Calls=%lld\n", totalNodes, p1Entries, p2Nodes, hEntries, p2Calls);
+  for (int ci = 0; ci < 10; ci++) printCubeOrients(ci, "END");
+#endif
   for (int ci = 0; ci < 10; ci++) {
     Cube *cube = &cubes[ci];
     int guard = 0;
@@ -2027,20 +2336,24 @@ fallback:
 }
 
 // ---------- corner PDB (corner+twist, 16-symmetry reduced) ----------
-static uint16_t cornerSym[16][40320];
+static uint16_t cornerSymT[40320][16];
 static uint8_t cornerPDB[168*40320];
 static uint32_t unrankPacked[40320];
 static uint32_t unrankEncPacked[40320];
 static int maskIdxTab[256];
 static int rank4Tab[256];
-static inline int enc8(const int8_t *p) {
-  int mask = 0, lowKey = 0, highKey = 0, li = 0, hi = 0;
-  for (int i = 0; i < 8; i++) {
-    int v = p[i];
-    if (v < 4) { mask |= 1 << i; lowKey |= v << (2 * li); li++; }
-    else { highKey |= (v - 4) << (2 * hi); hi++; }
-  }
+static uint32_t encHalf[4096];
+static inline int enc8Packed(uint32_t pk) {
+  uint32_t lo = encHalf[pk & 0xFFF], hi = encHalf[(pk >> 12) & 0xFFF];
+  int mask = (int)(lo & 15) | (int)((hi & 15) << 4);
+  int lowKey = (int)((lo >> 4) & 0xFF) | (int)(((hi >> 4) & 0xFF) << (2 * (int)((lo >> 12) & 7)));
+  int highKey = (int)((lo >> 15) & 0xFF) | (int)(((hi >> 15) & 0xFF) << (2 * (int)((lo >> 23) & 7)));
   return (maskIdxTab[mask] * 24 + rank4Tab[lowKey]) * 24 + rank4Tab[highKey];
+}
+static inline int enc8(const int8_t *p) {
+  uint32_t pk = 0;
+  for (int i = 0; i < 8; i++) pk |= (uint32_t)p[i] << (3 * i);
+  return enc8Packed(pk);
 }
 static void buildRankTables(void) {
   int8_t tmp[8];
@@ -2052,6 +2365,11 @@ static void buildRankTables(void) {
     int r = 0, mask = 0;
     for (int i = 0; i < 4; i++) { r = r * (4 - i) + v[i] - POP8[mask & ((1 << v[i]) - 1)]; mask |= 1 << v[i]; }
     rank4Tab[k] = r;
+  }
+  for (int h = 0; h < 4096; h++) {
+    int mask = 0, lowKey = 0, highKey = 0, li = 0, hi2 = 0;
+    for (int i = 0; i < 4; i++) { int v = (h >> (3*i)) & 7; if (v < 4) { mask |= 1 << i; lowKey |= v << (2*li); li++; } else { highKey |= (v-4) << (2*hi2); hi2++; } }
+    encHalf[h] = (uint32_t)mask | ((uint32_t)lowKey << 4) | ((uint32_t)li << 12) | ((uint32_t)highKey << 15) | ((uint32_t)hi2 << 23);
   }
   for (int r = 0; r < 40320; r++) {
     uint32_t pk = unrankPacked[r];
@@ -2088,13 +2406,13 @@ static void buildCornerPDB(void) {
       if (conjOk) {
         uint32_t pk = unrankPacked[c]; int8_t cp2[8];
         for (int i = 0; i < 8; i++) cp2[Pc[s][i]] = Pc[s][(pk >> (3*i)) & 7];
-        cornerSym[s][c] = (uint16_t)rank8(cp2);
+        cornerSymT[c][s] = (uint16_t)rank8(cp2);
       } else {
         Cubie cb; unrank8(c, cb.cp);
         for (int i = 0; i < 8; i++) cb.co[i] = 0;
         for (int i = 0; i < 12; i++) { cb.ep[i] = (int8_t)i; cb.eo[i] = 0; }
         Cubie sc; symCubie(&cb, &udMats[s], &sc);
-        cornerSym[s][c] = (uint16_t)cornerCoord(sc.cp);
+        cornerSymT[c][s] = (uint16_t)cornerCoord(sc.cp);
       }
     }
   }
@@ -2112,8 +2430,8 @@ static void buildCornerPDB(void) {
         for (int m = 0; m < 18; m++) {
           int c2 = cornerMove[cb+m], t2 = twistMove[tb+m];
           int cls2 = twistClass[t2];
-          int cmin = cornerSym[twistCandSyms[t2][0]][c2];
-          for (int ci2 = 1; ci2 < twistCandCount[t2]; ci2++) { int v = cornerSym[twistCandSyms[t2][ci2]][c2]; if (v < cmin) cmin = v; }
+          int cmin = cornerSymT[c2][twistCandSyms[t2][0]];
+          for (int ci2 = 1; ci2 < twistCandCount[t2]; ci2++) { int v = cornerSymT[c2][twistCandSyms[t2][ci2]]; if (v < cmin) cmin = v; }
           int idx2 = cls2 * 40320 + cmin;
           if (cornerPDB[idx2] == 255) { cornerPDB[idx2] = (uint8_t)nd; any = 1; }
         }
@@ -2124,8 +2442,8 @@ static void buildCornerPDB(void) {
 }
 static int cornerPDBdist(int corner, int twist) {
   if (!useReduced) return cornerDist[corner];
-  int cmin = cornerSym[twistCandSyms[twist][0]][corner];
-  for (int i = 1; i < twistCandCount[twist]; i++) { int v = cornerSym[twistCandSyms[twist][i]][corner]; if (v < cmin) cmin = v; }
+  int cmin = cornerSymT[corner][twistCandSyms[twist][0]];
+  for (int i = 1; i < twistCandCount[twist]; i++) { int v = cornerSymT[corner][twistCandSyms[twist][i]]; if (v < cmin) cmin = v; }
   return cornerPDB[twistClass[twist] * 40320 + cmin];
 }
 // ---------- edge PDB (slice + UD-edge order) ----------
@@ -2161,9 +2479,9 @@ static void buildUdSymPerm(void) {
 }
 static int udSymImage(int s, int slice, int uo) {
   uint32_t pk = unrankEncPacked[uo];
-  int8_t nord[8];
-  for (int k = 0; k < 8; k++) nord[k] = edgePc[s][(pk >> (3 * udSymPerm[s][slice][k])) & 7];
-  return enc8(nord);
+  uint32_t npk = 0;
+  for (int k = 0; k < 8; k++) npk |= (uint32_t)edgePc[s][(pk >> (3 * udSymPerm[s][slice][k])) & 7] << (3*k);
+  return enc8Packed(npk);
 }
 static int canonEdgeIdx(int slice, int uo) {
   int best = udSymImage(sliceCandSyms[slice][0], slice, uo);
@@ -2226,7 +2544,6 @@ static int buildEdgePDBReduced(void) {
   for (int i = 0; i < SZ; i++) edgePDB[i] = 255;
   int8_t idp[8] = {0,1,2,3,4,5,6,7};
   edgePDB[canonEdgeIdx(494, enc8(idp))] = 0;
-  int8_t ord[8], nord[8];
   for (int d = 0; ; d++) {
     int nd = d + 1, any = 0;
     int idx = 0;
@@ -2236,10 +2553,10 @@ static int buildEdgePDBReduced(void) {
       for (int uo = 0; uo < 40320; uo++, idx++) {
         if (edgePDB[idx] != d) continue;
         uint32_t pk = unrankEncPacked[uo];
-        for (int i = 0; i < 8; i++) ord[i] = (int8_t)((pk >> (3*i)) & 7);
         for (int m = 0; m < 18; m++) {
-          for (int i = 0; i < 8; i++) nord[i] = ord[udPermTable[sl][m][i]];
-          int idx2 = canonEdgeIdx(sliceMove[sb+m], enc8(nord));
+          uint32_t npk = 0;
+          for (int i = 0; i < 8; i++) npk |= ((pk >> (3 * udPermTable[sl][m][i])) & 7) << (3*i);
+          int idx2 = canonEdgeIdx(sliceMove[sb+m], enc8Packed(npk));
           if (edgePDB[idx2] == 255) { edgePDB[idx2] = (uint8_t)nd; any = 1; }
         }
       }
@@ -2453,6 +2770,44 @@ int main(int argc, char **argv) {
     FILE *f = fopen(path, "r"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return 1; }
     char buf[128]; if (!fgets(buf, sizeof(buf), f)) return 1; fclose(f);
     for (int i = 0; i < 54; i++) inputBuf[ci*64+i] = buf[i];
+  }
+  if (argc > 5 && argv[5][0] == 'e') {
+    // experiment: per-orient isolated cap13/14/15 completions for cube argv[4]
+    int ci = atoi(argv[4]) - 1;
+    long long cap15budget = argc > 6 ? atoll(argv[6]) : 120000000LL;
+    TOTAL_CAP_G = 4000000000LL; totalNodes = 0; memoClear(); excMemoClear(); sandMemoClear();
+    setupCubes();
+    Cube *cube = &cubes[ci];
+    curPhase = "EXP";
+    for (int oi = 0; oi < 6; oi++) runSlice(&cube->orients[oi], 11, 4000000LL);
+    for (int oi = 0; oi < 6; oi++) { while (cube->orients[oi].doneCap < 12) runSlice(&cube->orients[oi], 12, 4000000LL); }
+    int B12 = cube->bestLen;
+    fprintf(stderr, "EXP cube %d B12=%d nodesAB=%lld\n", ci+1, B12, totalNodes);
+    for (int oi = 0; oi < 6; oi++) {
+      Orient *o = &cube->orients[oi];
+      fprintf(stderr, "EXP c%d o%d B12feat lb12=%d bestEst=%d sand=%d base12=%lld oBest=%d lb=%d\n", ci+1, oi, o->lb12, o->bestEst, o->sandEst, o->base12, o->bestLen, o->lb);
+    }
+    for (int oi = 0; oi < 6; oi++) {
+      Orient *o = &cube->orients[oi];
+      cube->bestLen = B12; cube->bestMoveLen = 0; o->bestLen = 99;
+      long long n0 = totalNodes;
+      while (o->doneCap < 13) runSlice(o, 13, 4000000LL);
+      int oB13 = o->bestLen;
+      fprintf(stderr, "EXP c%d o%d cap13 cost=%lld oBest=%d lb13=%d live13=%d bestEst=%d sand=%d\n", ci+1, oi, totalNodes-n0, oB13, o->lb13, o->live13, o->bestEst, o->sandEst);
+      cube->bestLen = B12 < oB13 ? B12 : oB13; cube->bestMoveLen = 0; o->bestLen = oB13;
+      n0 = totalNodes;
+      while (o->doneCap < 14) runSlice(o, 14, 4000000LL);
+      int oB14 = o->bestLen;
+      fprintf(stderr, "EXP c%d o%d cap14 cost=%lld oBest=%d lb14=%d live14=%d bestEst=%d sand=%d\n", ci+1, oi, totalNodes-n0, oB14, o->lb14, o->live14, o->bestEst, o->sandEst);
+      int curB = B12 < oB14 ? B12 : oB14;
+      if (curB > B12 - 2 || o->lb14 < curB) {
+        cube->bestLen = curB; cube->bestMoveLen = 0; o->bestLen = oB14;
+        n0 = totalNodes;
+        while (o->doneCap < 15 && totalNodes - n0 < cap15budget) runSlice(o, 15, 4000000LL);
+        fprintf(stderr, "EXP c%d o%d cap15 cost=%lld oBest=%d doneCap=%d lb14=%d live14=%d\n", ci+1, oi, totalNodes-n0, o->bestLen, o->doneCap, o->lb14, o->live14);
+      }
+    }
+    return 0;
   }
   if (argc > 5) {
     int ci = atoi(argv[4]) - 1; int L = atoi(argv[5]); long long ncap = argc > 6 ? atoll(argv[6]) : 500000000LL;
